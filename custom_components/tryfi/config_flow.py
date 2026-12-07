@@ -219,8 +219,10 @@ class TryFiConfigFlow(ConfigFlow, domain=DOMAIN):
             return None, {"base": "invalid_auth"}
         except TryFiError:
             return None, {"base": "cannot_connect"}
-        except Exception:
-            _LOGGER.exception("Unexpected error signing in to TryFi")
+        except Exception as err:
+            _LOGGER.error(
+                "Unexpected error signing in to TryFi (%s)", type(err).__name__
+            )
             return None, {"base": "unknown"}
         return user_id, {}
 

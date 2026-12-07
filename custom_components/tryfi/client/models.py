@@ -137,13 +137,8 @@ class Collar:
             try:
                 group(device)
             # OverflowError: JSON can carry Infinity, which int() refuses.
-            except (KeyError, TypeError, ValueError, OverflowError) as err:
-                LOGGER.debug(
-                    "Collar %s: %s not reported (%r)",
-                    self.device_id,
-                    group.__name__,
-                    err,
-                )
+            except (KeyError, TypeError, ValueError, OverflowError):
+                LOGGER.debug("TryFi collar reading unavailable in %s", group.__name__)
 
     def _read_module(self, device: JSON) -> None:
         self.module_id = device["moduleId"]
