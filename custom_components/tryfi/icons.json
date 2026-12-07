@@ -22,6 +22,9 @@
       "base": {
         "default": "mdi:router-wireless"
       },
+      "last_completed_walk": {
+        "default": "mdi:walk"
+      },
       "activity_type": {
         "default": "mdi:paw",
         "state": {

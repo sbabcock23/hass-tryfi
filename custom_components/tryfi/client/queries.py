@@ -6,10 +6,12 @@ the queries that work against TryFi today: a changed one cannot be tested
 without an account, and a broken one breaks every install at once.
 tests/test_queries.py pins a hash of every composed query for that reason.
 
-The rest query is the one exception: TryFi removed restSummaryFeed in November
+The rest query is an exception: TryFi removed restSummaryFeed in November
 2026, so it is sbabcock23/pytryfi#44's restFeed query instead, again copied
 character for character (#117).
 """
+
+import json
 
 API_HOST_URL_BASE = "https://api.tryfi.com"
 API_GRAPHQL = "/graphql"
@@ -17,6 +19,24 @@ API_LOGIN = "/auth/login"
 PET_MODE_NORMAL = "NORMAL"
 PET_MODE_LOST = "LOST_DOG"
 VAR_PET_ID = "__PET_ID__"
+
+
+def walk_history(pet_id: str) -> str:
+    """Read the recent per-pet feed documented in tryfi/hass-tryfi#48."""
+    return f"""query {{
+  pet(id: {json.dumps(pet_id)}) {{
+    activityFeed {{
+      activities {{
+        __typename
+        start
+        end
+        ... on Walk {{ distance }}
+      }}
+    }}
+  }}
+}}"""
+
+
 QUERY_CURRENT_USER = "query {  currentUser {    ...UserDetails  }}"
 QUERY_CURRENT_USER_FULL_DETAIL = "query {  currentUser {    ...UserFullDetails  }}"
 QUERY_PET_CURRENT_LOCATION = (

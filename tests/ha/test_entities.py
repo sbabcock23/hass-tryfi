@@ -83,8 +83,10 @@ async def test_unique_ids_and_entity_ids_match_upstream(
     hass: HomeAssistant, entry: MockConfigEntry, loaded: FakeCloud
 ) -> None:
     by_unique = {e.unique_id: e.entity_id for e in _registry(hass, entry)}
-    # The upstream set, plus the one new sensor 0.1.0 adds.
-    assert set(by_unique) == UPSTREAM_UNIQUE_IDS | {f"{PET_ID}-signal-strength"}
+    assert set(by_unique) == UPSTREAM_UNIQUE_IDS | {
+        f"{PET_ID}-signal-strength",
+        f"{PET_ID}-last-completed-walk",
+    }
     assert {by_unique[u] for u in UPSTREAM_UNIQUE_IDS} == UPSTREAM_ENTITY_IDS
 
 
@@ -183,6 +185,7 @@ async def test_statistics_sensors(hass: HomeAssistant, loaded: FakeCloud) -> Non
     assert steps.state == "4321"
     assert steps.attributes["state_class"] == "total_increasing"
     assert steps.attributes["unit_of_measurement"] == "steps"
+    assert steps.attributes["step_goal"] == 10000
 
     distance = hass.states.get("sensor.biscuit_daily_distance")
     assert float(distance.state) == pytest.approx(3.456)
@@ -217,6 +220,39 @@ async def test_activity_and_place(hass: HomeAssistant, loaded: FakeCloud) -> Non
     assert hass.states.get("sensor.kitchen_base").state == "Online"
 
 
+async def test_missing_goal_keeps_daily_steps(
+    hass: HomeAssistant, loaded: FakeCloud, freezer: FrozenDateTimeFactory
+) -> None:
+    loaded.daily_step_goal = None
+    loaded.daily_steps = 5000
+    await _advance(hass, freezer)
+    steps = hass.states.get("sensor.biscuit_daily_steps")
+    assert steps.state == "5000"
+    assert "step_goal" not in steps.attributes
+
+
+async def test_last_completed_walk(
+    hass: HomeAssistant, entry: MockConfigEntry, cloud: FakeCloud
+) -> None:
+    cloud.walk_activities = [
+        {
+            "__typename": "Walk",
+            "start": "2026-11-10T07:30:00Z",
+            "end": "2026-11-10T07:50:00Z",
+            "distance": 1030.5,
+        }
+    ]
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    sensor = hass.states.get("sensor.biscuit_last_completed_walk")
+    assert sensor.state == "2026-11-10T07:50:00+00:00"
+    assert sensor.attributes["device_class"] == "timestamp"
+    assert sensor.attributes["started_at"] == "2026-11-10T07:30:00+00:00"
+    assert sensor.attributes["distance_m"] == 1030.5
+    assert sensor.attributes["history_status"] == "current"
+
+
 async def test_walking(
     hass: HomeAssistant, loaded: FakeCloud, freezer: FrozenDateTimeFactory
 ) -> None:
@@ -227,6 +263,8 @@ async def test_walking(
     assert place.state == STATE_UNKNOWN
     tracker = hass.states.get("device_tracker.biscuit_tracker")
     assert tracker.attributes["latitude"] == pytest.approx(10.101)
+    assert tracker.attributes["position_timestamp"] == "2026-11-10T07:31:00+00:00"
+    assert tracker.attributes["position_timestamp_source"] == "point"
 
 
 @pytest.mark.parametrize(
@@ -307,6 +345,8 @@ async def test_tracker(hass: HomeAssistant, loaded: FakeCloud) -> None:
     assert state.attributes["latitude"] == pytest.approx(10.001)
     assert state.attributes["longitude"] == pytest.approx(20.002)
     assert state.attributes["source_type"] == "gps"
+    assert state.attributes["position_timestamp"] == "2026-11-10T07:18:00+00:00"
+    assert state.attributes["position_timestamp_source"] == "last_report"
     assert state.attributes["entity_picture"] == "https://example.com/p.jpg"
     # Not on the tracker any more; the battery sensor carries it.
     assert "battery_level" not in state.attributes
@@ -324,6 +364,7 @@ async def test_tracker_without_a_fix_is_unknown_not_an_error(
     state = hass.states.get("device_tracker.biscuit_tracker")
     assert state.state == STATE_UNKNOWN
     assert "latitude" not in state.attributes
+    assert "position_timestamp" not in state.attributes
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 

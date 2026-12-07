@@ -92,6 +92,9 @@ class FakeCloud:
         self.charging = False
         self.battery = 87
         self.daily_steps = 4321
+        self.daily_step_goal: int | None = 10000
+        self.walk_activities: list[dict[str, Any]] = []
+        self.walk_history_fails = False
         self.requests: list[str] = []
         # Emails that sign in to the same account, by the account's user id.
         self.user_ids = {
@@ -203,6 +206,7 @@ class FakeCloud:
                 "__typename": "OngoingWalk",
                 "areaName": "Park",
                 "start": "2026-11-10T07:30:00Z",
+                "lastReportTimestamp": "2026-11-10T07:32:00Z",
                 "positions": positions,
                 "path": [here, there],
             }
@@ -213,6 +217,7 @@ class FakeCloud:
             "__typename": "OngoingRest",
             "areaName": "Home",
             "start": "2026-11-10T07:00:00Z",
+            "lastReportTimestamp": "2026-11-10T07:18:00Z",
             "position": here,
             "place": place,
         }
@@ -222,7 +227,10 @@ class FakeCloud:
             return {"stepGoal": 10000, "totalSteps": steps, "totalDistance": metres}
 
         return {
-            "dailyStat": period(self.daily_steps, 3456.0),
+            "dailyStat": {
+                **period(self.daily_steps, 3456.0),
+                "stepGoal": self.daily_step_goal,
+            },
             "weeklyStat": period(30000, 23456.0),
             "monthlyStat": period(120000, 98765.0),
         }
@@ -299,6 +307,12 @@ class FakeCloud:
         if "restFeed(" in text:
             self.requests.append("rest")
             return FakeResponse(200, {"data": {"pet": self.rest()}})
+        if "activityFeed" in text:
+            self.requests.append("walk_history")
+            if self.walk_history_fails:
+                raise TimeoutError
+            pet = {"activityFeed": {"activities": self.walk_activities}}
+            return FakeResponse(200, {"data": {"pet": pet}})
         assert "UserFullDetails" in text.split("fragment")[0], text[:80]
         self.requests.append("households")
         return FakeResponse(200, self.households_answer())

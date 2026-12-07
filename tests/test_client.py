@@ -20,6 +20,7 @@ from custom_components.tryfi.client import (
     TryFiConnectionError,
     TryFiError,
 )
+from custom_components.tryfi.client import client as client_module
 
 COLLARLESS = {"id": "pet-nano", "name": "Whiskers", "device": None}
 
@@ -47,7 +48,14 @@ async def test_a_good_sign_in_reads_the_whole_account(cloud: FakeCloud) -> None:
     assert [base.name for base in client.bases] == ["Kitchen Base"]
     # Only what the integration uses: no separate query for the user's
     # profile, which pytryfi made and nothing read.
-    assert cloud.requests == ["login", "households", "location", "stats", "rest"]
+    assert cloud.requests == [
+        "login",
+        "households",
+        "location",
+        "stats",
+        "rest",
+        "walk_history",
+    ]
 
 
 async def test_signing_in_starts_from_a_clean_cookie_jar(cloud: FakeCloud) -> None:
@@ -232,7 +240,27 @@ async def test_a_walk_reads_its_latest_position(cloud: FakeCloud) -> None:
 
 async def test_a_walk_with_no_positions_yet_uses_its_path(cloud: FakeCloud) -> None:
     cloud.location_mode = "walk_no_positions"
-    assert (await _signed_in(cloud)).pets[0].latitude == pytest.approx(10.101)
+    pet = (await _signed_in(cloud)).pets[0]
+    assert pet.latitude == pytest.approx(10.101)
+    assert pet.position_timestamp == datetime(2026, 11, 10, 7, 32, tzinfo=UTC)
+    assert pet.position_timestamp_source == "last_report"
+
+
+async def test_an_undated_fix_has_no_timestamp(cloud: FakeCloud) -> None:
+    cloud.location_mode = "walk"
+    original = cloud.location
+
+    def location():
+        activity = original()
+        activity["positions"][-1]["date"] = "invalid"
+        activity["lastReportTimestamp"] = "2026-11-10T07:32:00"
+        return activity
+
+    cloud.location = location
+    pet = (await _signed_in(cloud)).pets[0]
+    assert pet.latitude == pytest.approx(10.101)
+    assert pet.position_timestamp is None
+    assert pet.position_timestamp_source is None
 
 
 async def test_no_fix_yet_is_no_position(cloud: FakeCloud) -> None:
@@ -250,6 +278,8 @@ async def test_a_failed_location_keeps_the_last_one(cloud: FakeCloud) -> None:
     pet = client.pets[0]
     assert pet.latitude == pytest.approx(10.001)
     assert pet.place_name == "Home"
+    assert pet.position_timestamp == datetime(2026, 11, 10, 7, 18, tzinfo=UTC)
+    assert pet.position_timestamp_source == "last_report"
     # Only the failed group is carried over; the rest is fresh.
     assert pet.steps["daily"] == 9999
 
@@ -259,6 +289,52 @@ async def test_a_failed_group_on_a_new_pet_is_simply_absent(cloud: FakeCloud) ->
     pet = (await _signed_in(cloud)).pets[0]
     assert pet.latitude is None
     assert pet.steps["daily"] == 4321
+
+
+async def test_walk_history_is_throttled_and_isolated(
+    cloud: FakeCloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 0
+    monkeypatch.setattr(client_module, "monotonic", lambda: now)
+    cloud.walk_history_fails = True
+    client = await _signed_in(cloud)
+    pet = client.pets[0]
+    assert pet.last_walk is None
+    assert pet.walk_history_status == "unavailable"
+    cloud.walk_history_fails = False
+    cloud.walk_activities = [
+        {"__typename": "Walk", "end": "2026-11-10T03:40:00-05:00", "distance": 780},
+        {"__typename": "Walk", "end": "2026-11-10T07:50:00Z"},
+        {"__typename": "Walk", "end": None},
+        {"__typename": "Travel", "end": "2026-11-10T09:00:00Z"},
+    ]
+    now += 899
+    await client.async_refresh()
+    assert cloud.requests.count("walk_history") == 1
+    now += 1
+    await client.async_refresh()
+    assert cloud.requests.count("walk_history") == 2
+    walk = client.pets[0].last_walk
+    assert walk is not None
+    assert walk.ended_at == datetime(2026, 11, 10, 8, 40, tzinfo=UTC)
+    assert walk.distance_m == 780
+    assert client.pets[0].walk_history_status == "current"
+
+    now += 900
+    cloud.walk_history_fails = True
+    cloud.daily_steps += 10
+    await client.async_refresh()
+    pet = client.pets[0]
+    assert pet.last_walk == walk
+    assert pet.walk_history_status == "retained"
+    assert pet.steps["daily"] == cloud.daily_steps
+
+    now += 900
+    cloud.walk_history_fails = False
+    cloud.walk_activities = []
+    await client.async_refresh()
+    assert client.pets[0].last_walk == walk
+    assert client.pets[0].walk_history_status == "retained"
 
 
 async def test_rest_missing_is_unknown_and_zero_totals_are_zero(
