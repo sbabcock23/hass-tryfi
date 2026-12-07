@@ -213,11 +213,14 @@ your TryFi password in the app.
 | Entities unavailable | TryFi isn't answering. They come back on their own; the log says why. |
 | A pet's entities unavailable, the rest fine | The pet is still on the account but its collar is not. Delete its device if it is not coming back. |
 | A device disappeared | TryFi stopped listing that pet or base on the account. It comes back, with the same entity ids, if TryFi lists it again. |
-| The light or Lost Mode says TryFi did not accept the change | TryFi refused it; the message says why. Nothing changed on the collar. |
+| The light or Lost Mode says TryFi did not accept the change | Check the connection and whether the same change works in the Fi app. The Home Assistant error gives the failure category. |
 | Setup says the account is already configured | Each TryFi account can be added once. |
 | TryFi asks you to sign in again | Your TryFi password changed. Enter the current one in the prompt on the TryFi entry. |
 | Distance reads 0 while steps climb | That's the figure TryFi returns; see [ENTITIES.md](docs/ENTITIES.md#what-the-numbers-mean). |
 | Something else | **Settings → Devices & Services → TryFi → ⋮ → Download diagnostics**. Your email, password, pet and place names and coordinates are already removed, so it can go straight into an issue. |
+
+TryFi's integration messages report the failed operation or HTTP status.
+For troubleshooting, use the diagnostics download alongside the error category.
 
 ## Documentation
 

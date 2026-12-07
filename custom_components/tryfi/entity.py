@@ -172,10 +172,7 @@ class TryFiPetEntity(CoordinatorEntity[TryFiDataUpdateCoordinator]):
                 raise HomeAssistantError(
                     translation_domain=DOMAIN,
                     translation_key="command_failed",
-                    translation_placeholders={
-                        "entity": self.name if isinstance(self.name, str) else "",
-                        "error": str(err),
-                    },
+                    translation_placeholders={"error": str(err)},
                 ) from err
         self.async_write_ha_state()
         await self.coordinator.async_request_refresh()

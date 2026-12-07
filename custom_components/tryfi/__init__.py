@@ -23,7 +23,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: TryFiConfigEntry) -> boo
         raise ConfigEntryAuthFailed(
             translation_domain=DOMAIN,
             translation_key="auth_failed",
-            translation_placeholders={"username": entry.data[CONF_USERNAME]},
         ) from err
     except TryFiError as err:
         raise ConfigEntryNotReady(

@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
+from traceback import format_exception
 
+import aiohttp
 import pytest
-from fakes import BASE_ID, MODULE_ID, PET_ID, FakeCloud, FakeSession
+from fakes import BASE_ID, MODULE_ID, PET_ID, FakeCloud, FakeResponse, FakeSession
 
 from custom_components.tryfi.client import (
     Collar,
@@ -310,24 +312,54 @@ async def test_a_failed_account_fetch_raises_and_keeps_the_last_data(
     # #56, #91: upstream swallowed this and the data silently went stale.
     client = await _signed_in(cloud)
     cloud.graphql_down = True
-    with pytest.raises(TryFiConnectionError, match="graphql unreachable"):
+    with pytest.raises(TryFiConnectionError, match="HTTP request failed"):
         await client.async_refresh()
     assert [pet.pet_id for pet in client.pets] == [PET_ID]
 
 
-async def test_a_graphql_error_raises_with_its_message(cloud: FakeCloud) -> None:
+async def test_a_graphql_error_omits_the_response_message(cloud: FakeCloud) -> None:
     client = await _signed_in(cloud)
-    cloud.graphql_errors = True
-    with pytest.raises(TryFiError, match="Not authenticated"):
+    message = "synthetic private account detail"
+    cloud.query = lambda text: FakeResponse(200, {"errors": [{"message": message}]})
+    with pytest.raises(TryFiError, match="error for the data request") as error:
         await client.async_refresh()
+    assert message not in "".join(format_exception(error.value))
+
+
+async def test_transport_error_hides_request_details_in_tracebacks(
+    cloud: FakeCloud,
+) -> None:
+    client = await _signed_in(cloud)
+    private_value = "synthetic-credential"
+
+    def query(text: str) -> FakeResponse:
+        raise aiohttp.InvalidURL(f"https://example.com/?credential={private_value}")
+
+    cloud.query = query
+    with pytest.raises(TryFiConnectionError, match="HTTP request failed") as error:
+        await client.async_refresh()
+    assert private_value not in "".join(format_exception(error.value))
+
+
+async def test_invalid_pet_readings_do_not_log_payloads_or_ids(
+    cloud: FakeCloud, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="custom_components.tryfi")
+    private_value = "synthetic-private-payload"
+    cloud.battery = private_value
+    cloud.daily_steps = private_value
+    await _signed_in(cloud)
+
+    assert "TryFi activity readings could not be refreshed" in caplog.text
+    assert private_value not in caplog.text
+    assert PET_ID not in caplog.text
+    assert cloud.device()["id"] not in caplog.text
 
 
 @pytest.mark.parametrize("body", [[], {"data": None}, {"data": []}])
 async def test_an_answer_that_is_not_graphql_raises(
     cloud: FakeCloud, body: object
 ) -> None:
-    from fakes import FakeResponse
-
     client = await _signed_in(cloud)
     cloud.query = lambda text: FakeResponse(200, body)  # type: ignore[method-assign]
     with pytest.raises(TryFiError):
@@ -335,8 +367,6 @@ async def test_an_answer_that_is_not_graphql_raises(
 
 
 async def test_an_expired_session_is_an_auth_error(cloud: FakeCloud) -> None:
-    from fakes import FakeResponse
-
     client = await _signed_in(cloud)
     cloud.query = lambda text: FakeResponse(401, {})  # type: ignore[method-assign]
     with pytest.raises(TryFiAuthError):
@@ -407,8 +437,9 @@ async def test_commands_send_what_upstream_sent(cloud: FakeCloud) -> None:
 async def test_a_refused_command_raises(cloud: FakeCloud) -> None:
     client = await _signed_in(cloud)
     cloud.mutations_rejected = True
-    with pytest.raises(TryFiCommandError, match="Not allowed"):
+    with pytest.raises(TryFiCommandError, match="refused the collar change") as error:
         await client.async_set_lost_mode(client.pets[0], True)
+    assert "Not allowed" not in "".join(format_exception(error.value))
     assert client.pets[0].collar.is_lost is False
 
 

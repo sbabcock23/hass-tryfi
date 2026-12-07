@@ -15,7 +15,6 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .api import TryFiAuthError, TryFiClient, TryFiError
 from .const import (
     CONF_POLLING_RATE,
-    CONF_USERNAME,
     DEFAULT_POLLING_RATE,
     DOMAIN,
     MIN_POLLING_RATE,
@@ -80,9 +79,6 @@ class TryFiDataUpdateCoordinator(DataUpdateCoordinator[TryFiClient]):
             raise ConfigEntryAuthFailed(
                 translation_domain=DOMAIN,
                 translation_key="auth_failed",
-                translation_placeholders={
-                    "username": self.config_entry.data[CONF_USERNAME]
-                },
             ) from err
         except TryFiError as err:
             # The coordinator logs this once when updates start failing and
@@ -113,7 +109,7 @@ class TryFiDataUpdateCoordinator(DataUpdateCoordinator[TryFiClient]):
         ):
             ours = {value for domain, value in device.identifiers if domain == DOMAIN}
             if ours and not ours & listed:
-                LOGGER.info("Removing %s: no longer on the TryFi account", device.name)
+                LOGGER.info("Removing a device no longer on the TryFi account")
                 # Not async_update_device(remove_config_entry_id=): deprecated
                 # from 2026.10. A TryFi device belongs to this entry alone.
                 registry.async_remove_device(device.id)
