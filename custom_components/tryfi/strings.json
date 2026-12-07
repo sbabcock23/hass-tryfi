@@ -83,6 +83,9 @@
       "collar_battery_level": {
         "name": "Collar battery level"
       },
+      "last_completed_walk": {
+        "name": "Last completed walk"
+      },
       "activity_type": {
         "name": "Activity type",
         "state": {

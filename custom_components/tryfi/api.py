@@ -25,7 +25,12 @@ __all__ = [
 
 
 async def async_connect(
-    hass: HomeAssistant, username: str, password: str, *, auto_cleanup: bool = True
+    hass: HomeAssistant,
+    username: str,
+    password: str,
+    *,
+    auto_cleanup: bool = True,
+    load_walk_history: bool = True,
 ) -> TryFiClient:
     """Sign in and read the account, on a session of the account's own.
 
@@ -39,7 +44,7 @@ async def async_connect(
     client = TryFiClient(session, username, password)
     try:
         await client.async_login()
-        await client.async_refresh()
+        await client.async_refresh(load_walk_history=load_walk_history)
     except BaseException:
         client.detach()
         raise
@@ -53,6 +58,8 @@ async def async_check(hass: HomeAssistant, username: str, password: str) -> str 
     session until it stops, so it is made without auto-cleanup and detached
     here whatever happens.
     """
-    client = await async_connect(hass, username, password, auto_cleanup=False)
+    client = await async_connect(
+        hass, username, password, auto_cleanup=False, load_walk_history=False
+    )
     client.detach()
     return client.user_id

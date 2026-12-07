@@ -16,7 +16,8 @@ Entity ids are built from the pet's name, so for a pet called Rex:
 | Activity type | `sensor.rex_activity_type` | `resting` / `walking` | An enum sensor; shown as Resting / Walking. |
 | Current place name | `sensor.rex_current_place_name` | e.g. `Home` | The saved place in the TryFi app; `unknown` when the pet is somewhere unsaved or walking. |
 | Current place address | `sensor.rex_current_place_address` | e.g. `1 Example Road` | As above. |
-| Daily steps | `sensor.rex_daily_steps` | steps | `total_increasing`, so it has long-term statistics. |
+| Daily steps | `sensor.rex_daily_steps` | steps | `total_increasing`, so it has long-term statistics. The `step_goal` attribute is Fi's daily target in steps, when provided and positive. |
+| Last completed walk | `sensor.rex_last_completed_walk` | timestamp | Completion time of the latest completed walk seen in Fi's recent activity feed. |
 | Daily distance | `sensor.rex_daily_distance` | km | As above. |
 | Daily sleep | `sensor.rex_daily_sleep` | min | As above. |
 | Daily nap | `sensor.rex_daily_nap` | min | As above. |
@@ -62,7 +63,23 @@ Enable any of them from the device page. Entities that already existed before
   removed on the next refresh. A pet still on the account without its collar
   is kept, unavailable, and can be deleted from its device page.
 - **Location is where the collar last reported**, which it does on its own
-  schedule.
+  schedule. When a displayed fix has a timestamp, the tracker exposes
+  `position_timestamp` as ISO 8601 in UTC and `position_timestamp_source` as
+  `point` for the selected walking point's date or `last_report` for Fi's
+  activity-level last report. Both attributes are absent when there is no
+  usable timestamp or fix. A failed location query retains the previous fix
+  and its timestamp together.
+- **Completed walk history** is checked at setup and at most once every 15
+  minutes per pet during regular polling. The query uses Fi's recent feed
+  with a 10-second timeout. The timestamp sensor uses Fi's walk end time in
+  UTC. The optional attributes `started_at` and `distance_m` contain the
+  start time in ISO 8601 UTC and distance in metres. The `history_status`
+  attribute is `current` when the latest result confirms the reading,
+  `retained` when the integration falls back to a previous reading,
+  `no_recent_walk` when a successful feed contains no usable completed walk
+  and there is no prior reading, or `unavailable` when the feed fails before
+  a walk is known. The sensor is `unknown` until a completed walk is known.
+  The retained reading is held in memory until the integration reloads.
 
 ## Moving from 0.0.x: states that changed
 

@@ -9,6 +9,7 @@ service, blocked a thread on every request, and set no timeout on any of them
 from __future__ import annotations
 
 import logging
+from time import monotonic
 from typing import Any, Final
 
 import aiohttp
@@ -40,6 +41,8 @@ GRAPHQL_URL: Final = f"{HOST}/graphql"
 # Long enough for TryFi on a slow day; short enough that a connection which
 # died silently costs one poll rather than every poll after it.
 TIMEOUT: Final = aiohttp.ClientTimeout(total=30)
+WALK_HISTORY_INTERVAL: Final = 15 * 60
+WALK_HISTORY_TIMEOUT: Final = aiohttp.ClientTimeout(total=10)
 
 # Statuses TryFi could plausibly use for rejected credentials or an expired
 # session. pytryfi treated any non-2xx login as a failure before reading it.
@@ -63,6 +66,7 @@ class TryFiClient:
         self.user_id: str | None = None
         self.pets: list[Pet] = []
         self.bases: list[Base] = []
+        self._walk_history_checked: dict[str, float] = {}
         # Every pet and base id the account listed in the last refresh,
         # including pets skipped for having no collar. Something absent from
         # these has left the account; something merely unreadable has not.
@@ -102,7 +106,7 @@ class TryFiClient:
         self._session.detach()
 
     # ------------------------------------------------------------- reading
-    async def async_refresh(self) -> None:
+    async def async_refresh(self, *, load_walk_history: bool = True) -> None:
         """Read every pet and base.
 
         One households query serves both; pytryfi made the same request twice
@@ -137,6 +141,8 @@ class TryFiClient:
                 listed_pets.add(pet_id)
                 pet = await self._read_pet(profile, previous)
                 if pet is not None:
+                    if load_walk_history:
+                        await self._refresh_walk_history(pet, previous.get(pet_id))
                     pets.append(pet)
             for raw in house_bases if isinstance(house_bases, list) else []:
                 try:
@@ -150,6 +156,12 @@ class TryFiClient:
         self.pets, self.bases = pets, bases
         self.listed_pet_ids, self.listed_base_ids = listed_pets, listed_bases
         self.listing_complete = complete
+        if complete:
+            self._walk_history_checked = {
+                pet_id: checked
+                for pet_id, checked in self._walk_history_checked.items()
+                if pet_id in listed_pets
+            }
 
     async def _read_pet(self, profile: JSON, previous: dict[str, Pet]) -> Pet | None:
         try:
@@ -168,13 +180,36 @@ class TryFiClient:
             ("rest", queries.rest, self._take_rest),
         ):
             try:
-                take(pet, await self._graphql(query(pet.pet_id)))
+                data, complete = await self._query(query(pet.pet_id))
+                if group == "location" and not complete:
+                    raise TryFiError("Incomplete location answer")
+                take(pet, data)
             # OverflowError: JSON can carry Infinity, which int() refuses.
             except (TryFiError, KeyError, TypeError, ValueError, OverflowError):
                 LOGGER.debug("TryFi %s readings could not be refreshed", group)
                 if old is not None:
                     pet.carry_over(old, group)
         return pet
+
+    async def _refresh_walk_history(self, pet: Pet, previous: Pet | None) -> None:
+        if previous is not None:
+            pet.last_walk = previous.last_walk
+            pet.walk_history_status = previous.walk_history_status
+        now = monotonic()
+        checked = self._walk_history_checked.get(pet.pet_id)
+        if checked is not None and now - checked < WALK_HISTORY_INTERVAL:
+            return
+        self._walk_history_checked[pet.pet_id] = now
+        try:
+            data, complete = await self._query(
+                queries.walk_history(pet.pet_id), timeout=WALK_HISTORY_TIMEOUT
+            )
+            if not complete:
+                raise TryFiError("Incomplete walk history answer")
+            pet.take_walk_history(dig(data, "pet", "activityFeed", "activities"))
+        except (TryFiError, TypeError):
+            pet.walk_history_status = "retained" if pet.last_walk else "unavailable"
+            LOGGER.debug("TryFi completed walk history could not be refreshed")
 
     # Each answer is {"pet": {...}}; the parsers take what is inside.
     @staticmethod
@@ -226,17 +261,17 @@ class TryFiClient:
             pet.collar.update(device)
 
     # ------------------------------------------------------------- transport
-    async def _graphql(self, query: str) -> JSON:
-        data, _ = await self._query(query)
-        return data
-
-    async def _query(self, query: str) -> tuple[JSON, bool]:
+    async def _query(
+        self, query: str, *, timeout: aiohttp.ClientTimeout = TIMEOUT
+    ) -> tuple[JSON, bool]:
         """TryFi's data, and whether it came without errors.
 
         GraphQL can answer with data and errors together, the errored fields
         null. The data is still used; the flag says it is not the whole story.
         """
-        body = await self._request("GET", GRAPHQL_URL, params={"query": query})
+        body = await self._request(
+            "GET", GRAPHQL_URL, params={"query": query}, timeout=timeout
+        )
         if not isinstance(body, dict):
             raise TryFiError("TryFi's answer was not an object")
         data = body.get("data")
@@ -265,12 +300,13 @@ class TryFiClient:
         url: str,
         *,
         login: bool = False,
+        timeout: aiohttp.ClientTimeout = TIMEOUT,
         **kwargs: Any,
     ) -> Any:
         headers = None if login else {"content-type": "application/json"}
         try:
             async with self._session.request(
-                method, url, headers=headers, timeout=TIMEOUT, **kwargs
+                method, url, headers=headers, timeout=timeout, **kwargs
             ) as response:
                 if response.status in _AUTH_STATUSES:
                     raise TryFiAuthError(
