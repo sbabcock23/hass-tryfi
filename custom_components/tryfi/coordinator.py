@@ -85,8 +85,10 @@ class TryFiDataUpdateCoordinator(DataUpdateCoordinator[TryFiClient]):
             )
 
     async def _async_refresh_walks(self) -> None:
-        await self.client.async_refresh_walk_history()
-        self.async_update_listeners()
+        # Only on a change: most polls read no history at all, and every
+        # notification rewrites every entity's state (review of #127).
+        if await self.client.async_refresh_walk_history():
+            self.async_update_listeners()
 
     async def _async_sign_in_and_retry(self) -> None:
         # Once per failed poll, never in a loop: an outage costs one sign-in a

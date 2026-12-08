@@ -24,6 +24,7 @@ from custom_components.tryfi.client import (
     TryFiError,
 )
 from custom_components.tryfi.client import client as client_module
+from custom_components.tryfi.client.models import CompletedWalk
 
 COLLARLESS = {"id": "pet-nano", "name": "Whiskers", "device": None}
 
@@ -418,6 +419,51 @@ async def test_walk_history_lands_on_the_pet_a_refresh_replaced(
     assert client.pets[0] is not stale
     assert client.pets[0].last_walk is not None
     assert stale.last_walk is None
+
+
+async def test_a_refresh_keeps_a_walk_read_while_it_ran(cloud: FakeCloud) -> None:
+    # Copied from the pets as they were when the refresh started, the first
+    # pet's walk was put back to the old one when the history read landed
+    # while the second pet was still being read (review of #127).
+    cloud.extra_pets = [{"id": "pet-0002", "name": "Pepper", "device": cloud.device()}]
+    client = await _signed_in(cloud)
+    walk = CompletedWalk(None, datetime(2026, 11, 10, 7, 50, tzinfo=UTC), None)
+    original = cloud.query
+    locations = 0
+
+    def query(text: str) -> FakeResponse:
+        nonlocal locations
+        if "ongoingActivity" in text:
+            locations += 1
+            if locations == 2:  # The second pet's location.
+                pet = client.get_pet(PET_ID)
+                assert pet is not None
+                pet.last_walk = walk
+                pet.walk_history_status = "current"
+        return original(text)
+
+    cloud.query = query  # type: ignore[method-assign]
+    await client.async_refresh()
+    pet = client.get_pet(PET_ID)
+    assert pet is not None
+    assert pet.last_walk == walk
+    assert pet.walk_history_status == "current"
+
+
+async def test_walk_history_says_whether_anything_changed(
+    cloud: FakeCloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 0
+    monkeypatch.setattr(client_module, "monotonic", lambda: now)
+    cloud.walk_activities = [{"__typename": "Walk", "end": "2026-11-10T07:50:00Z"}]
+    client = await _signed_in(cloud)
+    assert await client.async_refresh_walk_history()
+    # Not due: nothing read, nothing changed.
+    assert not await client.async_refresh_walk_history()
+    now += 900
+    # Read again, the same walk.
+    assert not await client.async_refresh_walk_history()
+    assert cloud.requests.count("walk_history") == 2
 
 
 @pytest.mark.parametrize("fails", [False, True])

@@ -26,6 +26,7 @@ from .models import (
     MODE_LOST,
     MODE_NORMAL,
     Base,
+    CompletedWalk,
     NoCollar,
     Pet,
     dig,
@@ -143,9 +144,6 @@ class TryFiClient:
                 listed_pets.add(pet_id)
                 pet = await self._read_pet(profile, previous)
                 if pet is not None:
-                    if (old := previous.get(pet_id)) is not None:
-                        pet.last_walk = old.last_walk
-                        pet.walk_history_status = old.walk_history_status
                     pets.append(pet)
             for raw in house_bases if isinstance(house_bases, list) else []:
                 try:
@@ -156,6 +154,14 @@ class TryFiClient:
                     continue
                 listed_bases.add(base.base_id)
                 bases.append(base)
+        # Walks from the pets entities read now, not from the start of this
+        # refresh: the background history read can land on them while this
+        # waits on TryFi, and a copy taken earlier put back the old walk,
+        # which the throttle then kept for 15 minutes (review of #127).
+        for pet in pets:
+            if (current := self.get_pet(pet.pet_id)) is not None:
+                pet.last_walk = current.last_walk
+                pet.walk_history_status = current.walk_history_status
         self.pets, self.bases = pets, bases
         self.listed_pet_ids, self.listed_base_ids = listed_pets, listed_bases
         self.listing_complete = complete
@@ -197,7 +203,7 @@ class TryFiClient:
                     pet.carry_over(old, group)
         return pet
 
-    async def async_refresh_walk_history(self) -> None:
+    async def async_refresh_walk_history(self) -> bool:
         """Read the latest completed walk of each pet that is due one.
 
         Separate from async_refresh so that a slow activity feed cannot hold
@@ -205,7 +211,10 @@ class TryFiClient:
         kept every later pet's location and steps unpublished, and setup
         waited on it (review of #125). Each pet is read at most once per
         WALK_HISTORY_INTERVAL, whatever the polling rate.
+
+        Returns whether any pet's walk or history status changed.
         """
+        before = self._walks()
         now = monotonic()
         due = [
             pet.pet_id
@@ -232,6 +241,12 @@ class TryFiClient:
                     pet.walk_history_status = (
                         "retained" if pet.last_walk else "unavailable"
                     )
+        return self._walks() != before
+
+    def _walks(self) -> dict[str, tuple[CompletedWalk | None, str]]:
+        return {
+            pet.pet_id: (pet.last_walk, pet.walk_history_status) for pet in self.pets
+        }
 
     # Each answer is {"pet": {...}}; the parsers take what is inside.
     @staticmethod

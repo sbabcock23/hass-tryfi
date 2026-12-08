@@ -253,6 +253,28 @@ async def test_last_completed_walk(
     assert sensor.attributes["history_status"] == "current"
 
 
+async def test_a_poll_notifies_entities_once(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    loaded: FakeCloud,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    # The walk history read after each poll notified every entity a second
+    # time, even when it read nothing (review of #127).
+    coordinator = entry.runtime_data
+    notified = 0
+
+    def count() -> None:
+        nonlocal notified
+        notified += 1
+
+    unsubscribe = coordinator.async_add_listener(count)
+    await _advance(hass, freezer)
+    unsubscribe()
+    assert notified == 1
+    assert "walk_history" in loaded.requests
+
+
 async def test_walking(
     hass: HomeAssistant, loaded: FakeCloud, freezer: FrozenDateTimeFactory
 ) -> None:
