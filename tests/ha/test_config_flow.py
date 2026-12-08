@@ -37,7 +37,7 @@ async def test_a_good_sign_in_creates_the_entry(
     await hass.async_block_till_done()
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert result["title"] == "someone@example.com"
+    assert result["title"] == "TryFi"
     assert result["data"] == GOOD
     # The session opened to check the password is not left behind.
     assert cloud.sessions[0].detached

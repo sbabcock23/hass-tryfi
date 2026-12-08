@@ -20,6 +20,12 @@ CONF_PASSWORD: Final = "password"
 CONF_POLLING_RATE: Final = "polling"
 
 
+# Not the login email, which entries used to be named after: Home Assistant
+# puts an entry's title in its setup warnings, so a rejected sign-in logged
+# the account's email (review of #126).
+DEFAULT_TITLE: Final = "TryFi"
+
+
 def account_id(username: str) -> str:
     """A login email as compared between entries: case and spaces aside."""
     return username.strip().lower()

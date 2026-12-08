@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import pytest
 from fakes import BASE_ID, PET_ID, FakeCloud
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.config_entries import SOURCE_BLUETOOTH, ConfigEntryState
@@ -136,8 +137,54 @@ async def test_reconfigure_changes_the_login_of_the_same_account(
     assert result["reason"] == "reconfigure_successful"
     assert entry.data["username"] == "renamed@example.com"
     assert entry.data["password"] == "new-password"
-    assert entry.title == "renamed@example.com"
+    # Not renamed after the new email: Home Assistant logs titles.
+    assert entry.title == "TryFi"
     assert entry.state is ConfigEntryState.LOADED
+
+
+async def test_reconfigure_keeps_a_title_the_user_chose(
+    hass: HomeAssistant, entry: MockConfigEntry, loaded: FakeCloud
+) -> None:
+    hass.config_entries.async_update_entry(entry, title="Our dogs")
+    result = await _reconfigure(hass, entry, "renamed@example.com", "correct-horse")
+    await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.title == "Our dogs"
+
+
+# ------------------------------------------------------------------- titles
+async def test_an_entry_named_after_its_email_is_renamed(
+    hass: HomeAssistant, entry: MockConfigEntry, loaded: FakeCloud
+) -> None:
+    # The fixture is shaped like upstream's entry, titled with the email.
+    assert entry.title == "TryFi"
+
+
+async def test_a_title_the_user_chose_is_kept(
+    hass: HomeAssistant, entry: MockConfigEntry, cloud: FakeCloud
+) -> None:
+    hass.config_entries.async_update_entry(entry, title="Our dogs")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.title == "Our dogs"
+
+
+async def test_a_rejected_sign_in_does_not_log_the_email(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    cloud: FakeCloud,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Home Assistant's own warning for ConfigEntryAuthFailed names the entry
+    # by its title, which used to be the email (review of #126).
+    hass.config_entries.async_update_entry(entry, title=" Someone@Example.com ")
+    cloud.login_mode = "reject_401"
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.title == "TryFi"
+    assert "could not authenticate" in caplog.text
+    assert "example.com" not in caplog.text.lower()
 
 
 async def test_reconfigure_refuses_a_different_account(

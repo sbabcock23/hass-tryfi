@@ -38,6 +38,7 @@ from .const import (
     CONF_POLLING_RATE,
     CONF_USERNAME,
     DEFAULT_POLLING_RATE,
+    DEFAULT_TITLE,
     DOMAIN,
     MIN_POLLING_RATE,
     account_id,
@@ -111,7 +112,7 @@ class TryFiConfigFlow(ConfigFlow, domain=DOMAIN):
                 await self.async_set_unique_id(user_id)
                 self._abort_if_unique_id_configured()
                 return self.async_create_entry(
-                    title=user_input[CONF_USERNAME],
+                    title=DEFAULT_TITLE,
                     data={
                         CONF_USERNAME: user_input[CONF_USERNAME],
                         CONF_PASSWORD: user_input[CONF_PASSWORD],
@@ -194,7 +195,6 @@ class TryFiConfigFlow(ConfigFlow, domain=DOMAIN):
                 return self.async_update_reload_and_abort(
                     entry,
                     unique_id=user_id,
-                    title=user_input[CONF_USERNAME],
                     data_updates={
                         CONF_USERNAME: user_input[CONF_USERNAME],
                         CONF_PASSWORD: user_input[CONF_PASSWORD],
@@ -219,8 +219,10 @@ class TryFiConfigFlow(ConfigFlow, domain=DOMAIN):
             return None, {"base": "invalid_auth"}
         except TryFiError:
             return None, {"base": "cannot_connect"}
-        except Exception:
-            _LOGGER.exception("Unexpected error signing in to TryFi")
+        except Exception as err:
+            _LOGGER.error(
+                "Unexpected error signing in to TryFi (%s)", type(err).__name__
+            )
             return None, {"base": "unknown"}
         return user_id, {}
 

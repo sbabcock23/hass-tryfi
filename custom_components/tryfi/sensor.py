@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -84,6 +85,7 @@ async def async_setup_entry(
                 for stat_time in SENSOR_STATS_BY_TIME
             ),
             PetActivitySensor(coordinator, pet),
+            PetLastCompletedWalkSensor(coordinator, pet),
             PetPlaceSensor(coordinator, pet, "Current Place Name"),
             PetPlaceSensor(coordinator, pet, "Current Place Address"),
             PetConnectionSensor(coordinator, pet),
@@ -146,6 +148,31 @@ class PetActivitySensor(TryFiPetEntity, SensorEntity):
     @property
     def native_value(self) -> str | None:
         return ACTIVITY_STATES.get(self.pet.activity_type or "")
+
+
+class PetLastCompletedWalkSensor(TryFiPetEntity, SensorEntity):
+    """Completion time of the newest walk reported by Fi's activity feed."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+
+    def __init__(self, coordinator: TryFiDataUpdateCoordinator, pet: Pet) -> None:
+        super().__init__(coordinator, pet, "last-completed-walk", "last_completed_walk")
+
+    @property
+    def native_value(self) -> datetime | None:
+        walk = self.pet.last_walk
+        return walk.ended_at if walk else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        pet = self.pet
+        attributes: dict[str, Any] = {"history_status": pet.walk_history_status}
+        if walk := pet.last_walk:
+            if walk.started_at is not None:
+                attributes["started_at"] = walk.started_at.isoformat()
+            if walk.distance_m is not None:
+                attributes["distance_m"] = walk.distance_m
+        return attributes
 
 
 class PetPlaceSensor(TryFiPetEntity, SensorEntity):
@@ -246,6 +273,15 @@ class PetStatsSensor(TryFiPetEntity, SensorEntity):
         if self._stat.divisor is None:
             return float(value) if not isinstance(value, int) else value
         return float(value) / self._stat.divisor
+
+    @property
+    def extra_state_attributes(self) -> dict[str, int] | None:
+        if (
+            self.translation_key == "daily_steps"
+            and (goal := self.pet.step_goal.get("daily")) is not None
+        ):
+            return {"step_goal": goal}
+        return None
 
 
 class TryFiBatterySensor(TryFiPetEntity, SensorEntity):

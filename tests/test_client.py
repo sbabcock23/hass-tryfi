@@ -7,10 +7,13 @@ library rather than the integration, or a finding from review.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from traceback import format_exception
 
+import aiohttp
 import pytest
-from fakes import BASE_ID, MODULE_ID, PET_ID, FakeCloud, FakeSession
+from fakes import BASE_ID, MODULE_ID, PET_ID, FakeCloud, FakeResponse, FakeSession
 
 from custom_components.tryfi.client import (
     Collar,
@@ -20,6 +23,8 @@ from custom_components.tryfi.client import (
     TryFiConnectionError,
     TryFiError,
 )
+from custom_components.tryfi.client import client as client_module
+from custom_components.tryfi.client.models import CompletedWalk
 
 COLLARLESS = {"id": "pet-nano", "name": "Whiskers", "device": None}
 
@@ -47,7 +52,13 @@ async def test_a_good_sign_in_reads_the_whole_account(cloud: FakeCloud) -> None:
     assert [base.name for base in client.bases] == ["Kitchen Base"]
     # Only what the integration uses: no separate query for the user's
     # profile, which pytryfi made and nothing read.
-    assert cloud.requests == ["login", "households", "location", "stats", "rest"]
+    assert cloud.requests == [
+        "login",
+        "households",
+        "location",
+        "stats",
+        "rest",
+    ]
 
 
 async def test_signing_in_starts_from_a_clean_cookie_jar(cloud: FakeCloud) -> None:
@@ -232,7 +243,27 @@ async def test_a_walk_reads_its_latest_position(cloud: FakeCloud) -> None:
 
 async def test_a_walk_with_no_positions_yet_uses_its_path(cloud: FakeCloud) -> None:
     cloud.location_mode = "walk_no_positions"
-    assert (await _signed_in(cloud)).pets[0].latitude == pytest.approx(10.101)
+    pet = (await _signed_in(cloud)).pets[0]
+    assert pet.latitude == pytest.approx(10.101)
+    assert pet.position_timestamp == datetime(2026, 11, 10, 7, 32, tzinfo=UTC)
+    assert pet.position_timestamp_source == "last_report"
+
+
+async def test_an_undated_fix_has_no_timestamp(cloud: FakeCloud) -> None:
+    cloud.location_mode = "walk"
+    original = cloud.location
+
+    def location():
+        activity = original()
+        activity["positions"][-1]["date"] = "invalid"
+        activity["lastReportTimestamp"] = "2026-11-10T07:32:00"
+        return activity
+
+    cloud.location = location
+    pet = (await _signed_in(cloud)).pets[0]
+    assert pet.latitude == pytest.approx(10.101)
+    assert pet.position_timestamp is None
+    assert pet.position_timestamp_source is None
 
 
 async def test_no_fix_yet_is_no_position(cloud: FakeCloud) -> None:
@@ -250,8 +281,53 @@ async def test_a_failed_location_keeps_the_last_one(cloud: FakeCloud) -> None:
     pet = client.pets[0]
     assert pet.latitude == pytest.approx(10.001)
     assert pet.place_name == "Home"
+    assert pet.position_timestamp == datetime(2026, 11, 10, 7, 18, tzinfo=UTC)
+    assert pet.position_timestamp_source == "last_report"
     # Only the failed group is carried over; the rest is fresh.
     assert pet.steps["daily"] == 9999
+
+
+async def test_a_partial_location_answer_keeps_its_fresh_fix(
+    cloud: FakeCloud,
+) -> None:
+    # An error on place.address alone froze the tracker at the old fix
+    # (review of #125); master published the new one.
+    client = await _signed_in(cloud)
+    cloud.here = {"latitude": 11.5, "longitude": 21.5}
+    cloud.location_partial = "address"
+    await client.async_refresh()
+    pet = client.pets[0]
+    assert pet.latitude == pytest.approx(11.5)
+    assert pet.longitude == pytest.approx(21.5)
+    assert pet.place_name == "Home"
+    assert pet.place_address is None
+    assert pet.position_timestamp == datetime(2026, 11, 10, 7, 18, tzinfo=UTC)
+
+
+async def test_a_partial_location_answer_without_a_fix_keeps_the_last(
+    cloud: FakeCloud,
+) -> None:
+    client = await _signed_in(cloud)
+    cloud.location_partial = "position"
+    cloud.location_mode = "rest_unsaved_place"
+    await client.async_refresh()
+    pet = client.pets[0]
+    # The old fix and the time it was taken, together.
+    assert pet.latitude == pytest.approx(10.001)
+    assert pet.longitude == pytest.approx(20.002)
+    assert pet.position_timestamp == datetime(2026, 11, 10, 7, 18, tzinfo=UTC)
+    assert pet.position_timestamp_source == "last_report"
+    # The rest of the answer is still taken.
+    assert pet.place_name is None
+
+
+async def test_a_partial_location_answer_on_a_new_pet_has_no_fix(
+    cloud: FakeCloud,
+) -> None:
+    cloud.location_partial = "position"
+    pet = (await _signed_in(cloud)).pets[0]
+    assert pet.latitude is None
+    assert pet.position_timestamp is None
 
 
 async def test_a_failed_group_on_a_new_pet_is_simply_absent(cloud: FakeCloud) -> None:
@@ -259,6 +335,153 @@ async def test_a_failed_group_on_a_new_pet_is_simply_absent(cloud: FakeCloud) ->
     pet = (await _signed_in(cloud)).pets[0]
     assert pet.latitude is None
     assert pet.steps["daily"] == 4321
+
+
+async def test_a_refresh_does_not_wait_for_walk_history(cloud: FakeCloud) -> None:
+    # In series inside the refresh, one slow feed held back every pet's
+    # location and steps (review of #125).
+    client = await _signed_in(cloud)
+    assert "walk_history" not in cloud.requests
+    await client.async_refresh()
+    assert "walk_history" not in cloud.requests
+
+
+async def test_walk_history_is_throttled_and_isolated(
+    cloud: FakeCloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 0
+    monkeypatch.setattr(client_module, "monotonic", lambda: now)
+    cloud.walk_history_fails = True
+    client = await _signed_in(cloud)
+    await client.async_refresh_walk_history()
+    pet = client.pets[0]
+    assert pet.last_walk is None
+    assert pet.walk_history_status == "unavailable"
+    cloud.walk_history_fails = False
+    cloud.walk_activities = [
+        {"__typename": "Walk", "end": "2026-11-10T03:40:00-05:00", "distance": 780},
+        {"__typename": "Walk", "end": "2026-11-10T07:50:00Z"},
+        {"__typename": "Walk", "end": None},
+        {"__typename": "Travel", "end": "2026-11-10T09:00:00Z"},
+    ]
+    now += 899
+    await client.async_refresh()
+    await client.async_refresh_walk_history()
+    assert cloud.requests.count("walk_history") == 1
+    now += 1
+    await client.async_refresh()
+    await client.async_refresh_walk_history()
+    assert cloud.requests.count("walk_history") == 2
+    walk = client.pets[0].last_walk
+    assert walk is not None
+    assert walk.ended_at == datetime(2026, 11, 10, 8, 40, tzinfo=UTC)
+    assert walk.distance_m == 780
+    assert client.pets[0].walk_history_status == "current"
+
+    # A refresh carries the walk over to the pet it builds.
+    cloud.daily_steps += 10
+    await client.async_refresh()
+    pet = client.pets[0]
+    assert pet.last_walk == walk
+    assert pet.walk_history_status == "current"
+    assert pet.steps["daily"] == cloud.daily_steps
+
+    now += 900
+    cloud.walk_history_fails = True
+    await client.async_refresh_walk_history()
+    assert client.pets[0].last_walk == walk
+    assert client.pets[0].walk_history_status == "retained"
+
+    now += 900
+    cloud.walk_history_fails = False
+    cloud.walk_activities = []
+    await client.async_refresh_walk_history()
+    assert client.pets[0].last_walk == walk
+    assert client.pets[0].walk_history_status == "retained"
+
+
+async def test_walk_history_lands_on_the_pet_a_refresh_replaced(
+    cloud: FakeCloud,
+) -> None:
+    client = await _signed_in(cloud)
+    cloud.walk_activities = [{"__typename": "Walk", "end": "2026-11-10T07:50:00Z"}]
+    original = cloud.query
+
+    def query(text: str) -> FakeResponse:
+        if "activityFeed" in text:
+            # A refresh finishing while the feed is answered.
+            client.pets = [replace(client.pets[0])]
+        return original(text)
+
+    cloud.query = query  # type: ignore[method-assign]
+    stale = client.pets[0]
+    await client.async_refresh_walk_history()
+    assert client.pets[0] is not stale
+    assert client.pets[0].last_walk is not None
+    assert stale.last_walk is None
+
+
+async def test_a_refresh_keeps_a_walk_read_while_it_ran(cloud: FakeCloud) -> None:
+    # Copied from the pets as they were when the refresh started, the first
+    # pet's walk was put back to the old one when the history read landed
+    # while the second pet was still being read (review of #127).
+    cloud.extra_pets = [{"id": "pet-0002", "name": "Pepper", "device": cloud.device()}]
+    client = await _signed_in(cloud)
+    walk = CompletedWalk(None, datetime(2026, 11, 10, 7, 50, tzinfo=UTC), None)
+    original = cloud.query
+    locations = 0
+
+    def query(text: str) -> FakeResponse:
+        nonlocal locations
+        if "ongoingActivity" in text:
+            locations += 1
+            if locations == 2:  # The second pet's location.
+                pet = client.get_pet(PET_ID)
+                assert pet is not None
+                pet.last_walk = walk
+                pet.walk_history_status = "current"
+        return original(text)
+
+    cloud.query = query  # type: ignore[method-assign]
+    await client.async_refresh()
+    pet = client.get_pet(PET_ID)
+    assert pet is not None
+    assert pet.last_walk == walk
+    assert pet.walk_history_status == "current"
+
+
+async def test_walk_history_says_whether_anything_changed(
+    cloud: FakeCloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 0
+    monkeypatch.setattr(client_module, "monotonic", lambda: now)
+    cloud.walk_activities = [{"__typename": "Walk", "end": "2026-11-10T07:50:00Z"}]
+    client = await _signed_in(cloud)
+    assert await client.async_refresh_walk_history()
+    # Not due: nothing read, nothing changed.
+    assert not await client.async_refresh_walk_history()
+    now += 900
+    # Read again, the same walk.
+    assert not await client.async_refresh_walk_history()
+    assert cloud.requests.count("walk_history") == 2
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_walk_history_for_a_pet_gone_meanwhile_is_dropped(
+    cloud: FakeCloud, fails: bool
+) -> None:
+    client = await _signed_in(cloud)
+    cloud.walk_history_fails = fails
+    original = cloud.query
+
+    def query(text: str) -> FakeResponse:
+        if "activityFeed" in text:
+            client.pets = []  # A refresh that no longer lists the pet.
+        return original(text)
+
+    cloud.query = query  # type: ignore[method-assign]
+    await client.async_refresh_walk_history()
+    assert client.pets == []
 
 
 async def test_rest_missing_is_unknown_and_zero_totals_are_zero(
@@ -310,24 +533,54 @@ async def test_a_failed_account_fetch_raises_and_keeps_the_last_data(
     # #56, #91: upstream swallowed this and the data silently went stale.
     client = await _signed_in(cloud)
     cloud.graphql_down = True
-    with pytest.raises(TryFiConnectionError, match="graphql unreachable"):
+    with pytest.raises(TryFiConnectionError, match="HTTP request failed"):
         await client.async_refresh()
     assert [pet.pet_id for pet in client.pets] == [PET_ID]
 
 
-async def test_a_graphql_error_raises_with_its_message(cloud: FakeCloud) -> None:
+async def test_a_graphql_error_omits_the_response_message(cloud: FakeCloud) -> None:
     client = await _signed_in(cloud)
-    cloud.graphql_errors = True
-    with pytest.raises(TryFiError, match="Not authenticated"):
+    message = "synthetic private account detail"
+    cloud.query = lambda text: FakeResponse(200, {"errors": [{"message": message}]})
+    with pytest.raises(TryFiError, match="error for the data request") as error:
         await client.async_refresh()
+    assert message not in "".join(format_exception(error.value))
+
+
+async def test_transport_error_hides_request_details_in_tracebacks(
+    cloud: FakeCloud,
+) -> None:
+    client = await _signed_in(cloud)
+    private_value = "synthetic-credential"
+
+    def query(text: str) -> FakeResponse:
+        raise aiohttp.InvalidURL(f"https://example.com/?credential={private_value}")
+
+    cloud.query = query
+    with pytest.raises(TryFiConnectionError, match="HTTP request failed") as error:
+        await client.async_refresh()
+    assert private_value not in "".join(format_exception(error.value))
+
+
+async def test_invalid_pet_readings_do_not_log_payloads_or_ids(
+    cloud: FakeCloud, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="custom_components.tryfi")
+    private_value = "synthetic-private-payload"
+    cloud.battery = private_value
+    cloud.daily_steps = private_value
+    await _signed_in(cloud)
+
+    assert "TryFi activity readings could not be refreshed" in caplog.text
+    assert private_value not in caplog.text
+    assert PET_ID not in caplog.text
+    assert cloud.device()["id"] not in caplog.text
 
 
 @pytest.mark.parametrize("body", [[], {"data": None}, {"data": []}])
 async def test_an_answer_that_is_not_graphql_raises(
     cloud: FakeCloud, body: object
 ) -> None:
-    from fakes import FakeResponse
-
     client = await _signed_in(cloud)
     cloud.query = lambda text: FakeResponse(200, body)  # type: ignore[method-assign]
     with pytest.raises(TryFiError):
@@ -335,8 +588,6 @@ async def test_an_answer_that_is_not_graphql_raises(
 
 
 async def test_an_expired_session_is_an_auth_error(cloud: FakeCloud) -> None:
-    from fakes import FakeResponse
-
     client = await _signed_in(cloud)
     cloud.query = lambda text: FakeResponse(401, {})  # type: ignore[method-assign]
     with pytest.raises(TryFiAuthError):
@@ -407,8 +658,9 @@ async def test_commands_send_what_upstream_sent(cloud: FakeCloud) -> None:
 async def test_a_refused_command_raises(cloud: FakeCloud) -> None:
     client = await _signed_in(cloud)
     cloud.mutations_rejected = True
-    with pytest.raises(TryFiCommandError, match="Not allowed"):
+    with pytest.raises(TryFiCommandError, match="refused the collar change") as error:
         await client.async_set_lost_mode(client.pets[0], True)
+    assert "Not allowed" not in "".join(format_exception(error.value))
     assert client.pets[0].collar.is_lost is False
 
 

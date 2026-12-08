@@ -71,6 +71,24 @@ def parse_time(value: Any) -> datetime | None:
     return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
 
 
+def _reported_time(value: Any) -> datetime | None:
+    """Return a timezone-aware Fi timestamp in UTC when one is usable."""
+    try:
+        parsed = parse_time(value)
+        if parsed is not None and parsed.tzinfo is not None:
+            return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class CompletedWalk:
+    started_at: datetime | None
+    ended_at: datetime
+    distance_m: float | None
+
+
 @dataclass(frozen=True, slots=True)
 class LedColor:
     code: int
@@ -137,13 +155,8 @@ class Collar:
             try:
                 group(device)
             # OverflowError: JSON can carry Infinity, which int() refuses.
-            except (KeyError, TypeError, ValueError, OverflowError) as err:
-                LOGGER.debug(
-                    "Collar %s: %s not reported (%r)",
-                    self.device_id,
-                    group.__name__,
-                    err,
-                )
+            except (KeyError, TypeError, ValueError, OverflowError):
+                LOGGER.debug("TryFi collar reading unavailable in %s", group.__name__)
 
     def _read_module(self, device: JSON) -> None:
         self.module_id = device["moduleId"]
@@ -194,6 +207,8 @@ class Pet:
     area_name: str | None = None
     latitude: float | None = None
     longitude: float | None = None
+    position_timestamp: datetime | None = None
+    position_timestamp_source: str | None = None
     activity_start: datetime | None = None
     place_name: str | None = None
     place_address: str | None = None
@@ -206,6 +221,8 @@ class Pet:
     # running total look like a reset to Home Assistant's statistics.
     sleep_s: dict[str, int | None] = field(default_factory=dict)
     nap_s: dict[str, int | None] = field(default_factory=dict)
+    last_walk: CompletedWalk | None = None
+    walk_history_status: str = "unavailable"
 
     @classmethod
     def from_profile(cls, profile: JSON) -> Pet:
@@ -238,23 +255,42 @@ class Pet:
         activity = obj(activity)
         self.activity_type = activity["__typename"]
         self.area_name = activity.get("areaName")
+        point_time = None
         try:
             if self.activity_type == ACTIVITY_WALK:
                 # A walk can start before its first position is in; the end of
                 # its path is a better fix than none.
                 positions = activity.get("positions") or []
                 if positions:
-                    position = positions[-1]["position"]
+                    point = positions[-1]
+                    position = point["position"]
+                    point_time = _reported_time(point.get("date"))
                 else:
                     position = (activity.get("path") or [])[-1]
             else:
                 position = activity["position"]
-            self.latitude = float(position["latitude"])
-            self.longitude = float(position["longitude"])
-            self.activity_start = parse_time(activity.get("start"))
-        except (KeyError, TypeError, ValueError, IndexError):
-            # No fix yet: the tracker shows unknown, not an error.
-            LOGGER.debug("Pet %s has no position yet", self.pet_id)
+            latitude = float(position["latitude"])
+            longitude = float(position["longitude"])
+        except (KeyError, TypeError, ValueError, IndexError, OverflowError):
+            self.latitude = self.longitude = None
+        else:
+            self.latitude, self.longitude = (
+                (latitude, longitude)
+                if -90 <= latitude <= 90 and -180 <= longitude <= 180
+                else (None, None)
+            )
+        self.position_timestamp = None
+        self.position_timestamp_source = None
+        self.activity_start = _reported_time(activity.get("start"))
+        if self.latitude is not None and self.longitude is not None:
+            if point_time is not None:
+                self.position_timestamp = point_time
+                self.position_timestamp_source = "point"
+            elif (
+                reported := _reported_time(activity.get("lastReportTimestamp"))
+            ) is not None:
+                self.position_timestamp = reported
+                self.position_timestamp_source = "last_report"
         # "place": null while resting somewhere that is not a saved place.
         place = activity.get("place")
         if isinstance(place, dict):
@@ -271,9 +307,42 @@ class Pet:
             stat = summary.get(f"{period}Stat")
             if not stat:
                 continue
-            self.step_goal[period] = int(stat["stepGoal"])
+            goal = dig(stat, "stepGoal")
+            try:
+                if not isinstance(goal, bool) and (steps_needed := int(goal)) > 0:
+                    self.step_goal[period] = steps_needed
+            except (TypeError, ValueError, OverflowError):
+                pass
             self.steps[period] = int(stat["totalSteps"])
             self.distance_m[period] = float(stat["totalDistance"])
+
+    def take_walk_history(self, activities: Any) -> None:
+        """Keep the latest dated Walk across the feed's recent results."""
+        if not isinstance(activities, list):
+            raise TypeError("expected a list of activities")
+        latest = None
+        for activity in activities:
+            if dig(activity, "__typename") != "Walk":
+                continue
+            end = _reported_time(activity.get("end"))
+            start = _reported_time(activity.get("start"))
+            if end is None or (start is not None and start > end):
+                continue
+            if latest is not None and end < latest.ended_at:
+                continue
+            distance = activity.get("distance")
+            if type(distance) not in (float, int) or not 0 <= distance < float("inf"):
+                distance = None
+            latest = CompletedWalk(start, end, distance)
+        if latest is not None and (
+            self.last_walk is None or latest.ended_at >= self.last_walk.ended_at
+        ):
+            self.last_walk = latest
+            self.walk_history_status = "current"
+        else:
+            self.walk_history_status = (
+                "retained" if self.last_walk else "no_recent_walk"
+            )
 
     def take_rest(self, summary: JSON) -> None:
         # Seconds, from restFeed: TryFi removed restSummaryFeed in November
@@ -285,11 +354,28 @@ class Pet:
             self.sleep_s[period] = _seconds(dig(rest, "sleepSecondsTotal"))
             self.nap_s[period] = _seconds(dig(rest, "napSecondsTotal"))
 
+    def keep_fix(self, previous: Pet) -> None:
+        """Keep the previous fix when this answer had none usable.
+
+        The fix and the time it was taken go together: a new time on an old
+        position would say the pet was there more recently than it was.
+        """
+        if self.latitude is None or self.longitude is None:
+            for name in _FIX:
+                setattr(self, name, getattr(previous, name))
+
     def carry_over(self, previous: Pet, group: str) -> None:
         """Keep the previous refresh's readings for a group whose query failed."""
         for name in _GROUPS[group]:
             setattr(self, name, getattr(previous, name))
 
+
+_FIX = (
+    "latitude",
+    "longitude",
+    "position_timestamp",
+    "position_timestamp_source",
+)
 
 _GROUPS = {
     "location": (
@@ -297,6 +383,8 @@ _GROUPS = {
         "area_name",
         "latitude",
         "longitude",
+        "position_timestamp",
+        "position_timestamp_source",
         "activity_start",
         "place_name",
         "place_address",

@@ -58,5 +58,15 @@ class TryFiPetTracker(TryFiPetEntity, TrackerEntity):
         return self.pet.longitude
 
     @property
+    def extra_state_attributes(self) -> dict[str, str] | None:
+        pet = self.pet
+        if pet.position_timestamp is None or pet.position_timestamp_source is None:
+            return None
+        return {
+            "position_timestamp": pet.position_timestamp.isoformat(),
+            "position_timestamp_source": pet.position_timestamp_source,
+        }
+
+    @property
     def source_type(self) -> SourceType:
         return SourceType.GPS
