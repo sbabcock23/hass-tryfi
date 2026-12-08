@@ -7,6 +7,7 @@ library rather than the integration, or a finding from review.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from traceback import format_exception
 
@@ -56,7 +57,6 @@ async def test_a_good_sign_in_reads_the_whole_account(cloud: FakeCloud) -> None:
         "location",
         "stats",
         "rest",
-        "walk_history",
     ]
 
 
@@ -286,11 +286,63 @@ async def test_a_failed_location_keeps_the_last_one(cloud: FakeCloud) -> None:
     assert pet.steps["daily"] == 9999
 
 
+async def test_a_partial_location_answer_keeps_its_fresh_fix(
+    cloud: FakeCloud,
+) -> None:
+    # An error on place.address alone froze the tracker at the old fix
+    # (review of #125); master published the new one.
+    client = await _signed_in(cloud)
+    cloud.here = {"latitude": 11.5, "longitude": 21.5}
+    cloud.location_partial = "address"
+    await client.async_refresh()
+    pet = client.pets[0]
+    assert pet.latitude == pytest.approx(11.5)
+    assert pet.longitude == pytest.approx(21.5)
+    assert pet.place_name == "Home"
+    assert pet.place_address is None
+    assert pet.position_timestamp == datetime(2026, 11, 10, 7, 18, tzinfo=UTC)
+
+
+async def test_a_partial_location_answer_without_a_fix_keeps_the_last(
+    cloud: FakeCloud,
+) -> None:
+    client = await _signed_in(cloud)
+    cloud.location_partial = "position"
+    cloud.location_mode = "rest_unsaved_place"
+    await client.async_refresh()
+    pet = client.pets[0]
+    # The old fix and the time it was taken, together.
+    assert pet.latitude == pytest.approx(10.001)
+    assert pet.longitude == pytest.approx(20.002)
+    assert pet.position_timestamp == datetime(2026, 11, 10, 7, 18, tzinfo=UTC)
+    assert pet.position_timestamp_source == "last_report"
+    # The rest of the answer is still taken.
+    assert pet.place_name is None
+
+
+async def test_a_partial_location_answer_on_a_new_pet_has_no_fix(
+    cloud: FakeCloud,
+) -> None:
+    cloud.location_partial = "position"
+    pet = (await _signed_in(cloud)).pets[0]
+    assert pet.latitude is None
+    assert pet.position_timestamp is None
+
+
 async def test_a_failed_group_on_a_new_pet_is_simply_absent(cloud: FakeCloud) -> None:
     cloud.location_fails = True
     pet = (await _signed_in(cloud)).pets[0]
     assert pet.latitude is None
     assert pet.steps["daily"] == 4321
+
+
+async def test_a_refresh_does_not_wait_for_walk_history(cloud: FakeCloud) -> None:
+    # In series inside the refresh, one slow feed held back every pet's
+    # location and steps (review of #125).
+    client = await _signed_in(cloud)
+    assert "walk_history" not in cloud.requests
+    await client.async_refresh()
+    assert "walk_history" not in cloud.requests
 
 
 async def test_walk_history_is_throttled_and_isolated(
@@ -300,6 +352,7 @@ async def test_walk_history_is_throttled_and_isolated(
     monkeypatch.setattr(client_module, "monotonic", lambda: now)
     cloud.walk_history_fails = True
     client = await _signed_in(cloud)
+    await client.async_refresh_walk_history()
     pet = client.pets[0]
     assert pet.last_walk is None
     assert pet.walk_history_status == "unavailable"
@@ -312,9 +365,11 @@ async def test_walk_history_is_throttled_and_isolated(
     ]
     now += 899
     await client.async_refresh()
+    await client.async_refresh_walk_history()
     assert cloud.requests.count("walk_history") == 1
     now += 1
     await client.async_refresh()
+    await client.async_refresh_walk_history()
     assert cloud.requests.count("walk_history") == 2
     walk = client.pets[0].last_walk
     assert walk is not None
@@ -322,21 +377,65 @@ async def test_walk_history_is_throttled_and_isolated(
     assert walk.distance_m == 780
     assert client.pets[0].walk_history_status == "current"
 
-    now += 900
-    cloud.walk_history_fails = True
+    # A refresh carries the walk over to the pet it builds.
     cloud.daily_steps += 10
     await client.async_refresh()
     pet = client.pets[0]
     assert pet.last_walk == walk
-    assert pet.walk_history_status == "retained"
+    assert pet.walk_history_status == "current"
     assert pet.steps["daily"] == cloud.daily_steps
+
+    now += 900
+    cloud.walk_history_fails = True
+    await client.async_refresh_walk_history()
+    assert client.pets[0].last_walk == walk
+    assert client.pets[0].walk_history_status == "retained"
 
     now += 900
     cloud.walk_history_fails = False
     cloud.walk_activities = []
-    await client.async_refresh()
+    await client.async_refresh_walk_history()
     assert client.pets[0].last_walk == walk
     assert client.pets[0].walk_history_status == "retained"
+
+
+async def test_walk_history_lands_on_the_pet_a_refresh_replaced(
+    cloud: FakeCloud,
+) -> None:
+    client = await _signed_in(cloud)
+    cloud.walk_activities = [{"__typename": "Walk", "end": "2026-11-10T07:50:00Z"}]
+    original = cloud.query
+
+    def query(text: str) -> FakeResponse:
+        if "activityFeed" in text:
+            # A refresh finishing while the feed is answered.
+            client.pets = [replace(client.pets[0])]
+        return original(text)
+
+    cloud.query = query  # type: ignore[method-assign]
+    stale = client.pets[0]
+    await client.async_refresh_walk_history()
+    assert client.pets[0] is not stale
+    assert client.pets[0].last_walk is not None
+    assert stale.last_walk is None
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_walk_history_for_a_pet_gone_meanwhile_is_dropped(
+    cloud: FakeCloud, fails: bool
+) -> None:
+    client = await _signed_in(cloud)
+    cloud.walk_history_fails = fails
+    original = cloud.query
+
+    def query(text: str) -> FakeResponse:
+        if "activityFeed" in text:
+            client.pets = []  # A refresh that no longer lists the pet.
+        return original(text)
+
+    cloud.query = query  # type: ignore[method-assign]
+    await client.async_refresh_walk_history()
+    assert client.pets == []
 
 
 async def test_rest_missing_is_unknown_and_zero_totals_are_zero(

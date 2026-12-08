@@ -68,9 +68,13 @@ Enable any of them from the device page. Entities that already existed before
   `point` for the selected walking point's date or `last_report` for Fi's
   activity-level last report. Both attributes are absent when there is no
   usable timestamp or fix. A failed location query retains the previous fix
-  and its timestamp together.
+  and its timestamp together. An answer that comes back with an error in some
+  other field (the place's address, say) still updates the fix; only when that
+  answer carries no usable fix is the previous one kept, with its timestamp.
 - **Completed walk history** is checked at setup and at most once every 15
-  minutes per pet during regular polling. The query uses Fi's recent feed
+  minutes per pet during regular polling, in the background after the other
+  readings are published, so a slow feed never holds them up. The query uses
+  Fi's recent feed
   with a 10-second timeout. The timestamp sensor uses Fi's walk end time in
   UTC. The optional attributes `started_at` and `distance_m` contain the
   start time in ISO 8601 UTC and distance in metres. The `history_status`

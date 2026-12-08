@@ -354,11 +354,28 @@ class Pet:
             self.sleep_s[period] = _seconds(dig(rest, "sleepSecondsTotal"))
             self.nap_s[period] = _seconds(dig(rest, "napSecondsTotal"))
 
+    def keep_fix(self, previous: Pet) -> None:
+        """Keep the previous fix when this answer had none usable.
+
+        The fix and the time it was taken go together: a new time on an old
+        position would say the pet was there more recently than it was.
+        """
+        if self.latitude is None or self.longitude is None:
+            for name in _FIX:
+                setattr(self, name, getattr(previous, name))
+
     def carry_over(self, previous: Pet, group: str) -> None:
         """Keep the previous refresh's readings for a group whose query failed."""
         for name in _GROUPS[group]:
             setattr(self, name, getattr(previous, name))
 
+
+_FIX = (
+    "latitude",
+    "longitude",
+    "position_timestamp",
+    "position_timestamp_source",
+)
 
 _GROUPS = {
     "location": (

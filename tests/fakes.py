@@ -70,6 +70,10 @@ class FakeCloud:
         # "rest", "rest_unsaved_place" (place: null), "walk", "walk_no_positions"
         self.location_mode = "rest"
         self.location_fails = False
+        # A location answer with an error beside it: "address" nulls only
+        # place.address, "position" nulls the fix itself.
+        self.location_partial: str | None = None
+        self.here = {"latitude": 10.001, "longitude": 20.002}
         self.graphql_errors = False
         # A households answer with an error beside partial data: the
         # household's pets come back null while its bases are readable.
@@ -191,7 +195,7 @@ class FakeCloud:
             # No ongoing activity with a position: what a collar that has never
             # had a fix looks like to pytryfi.
             return {"__typename": "OngoingRest", "areaName": None}
-        here = {"latitude": 10.001, "longitude": 20.002}
+        here = dict(self.here)
         there = {"latitude": 10.101, "longitude": 20.202}
         if self.location_mode.startswith("walk"):
             positions = (
@@ -298,9 +302,15 @@ class FakeCloud:
             self.requests.append("location")
             if self.location_fails:
                 raise aiohttp.ClientConnectionError("location query failed")
-            return FakeResponse(
-                200, {"data": {"pet": {"ongoingActivity": self.location()}}}
-            )
+            activity = self.location()
+            body: dict[str, Any] = {"data": {"pet": {"ongoingActivity": activity}}}
+            if self.location_partial == "address":
+                activity["place"]["address"] = None
+            elif self.location_partial == "position":
+                activity["position"] = None
+            if self.location_partial:
+                body["errors"] = [{"message": "Could not resolve a field"}]
+            return FakeResponse(200, body)
         if "currentActivitySummary" in text:
             self.requests.append("stats")
             return FakeResponse(200, {"data": {"pet": self.stats()}})

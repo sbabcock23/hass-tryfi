@@ -243,7 +243,7 @@ async def test_last_completed_walk(
         }
     ]
     assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     sensor = hass.states.get("sensor.biscuit_last_completed_walk")
     assert sensor.state == "2026-11-10T07:50:00+00:00"
