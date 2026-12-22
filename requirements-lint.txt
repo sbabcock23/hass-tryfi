@@ -3,7 +3,7 @@
 #
 # Dependabot watches this file, so the upgrade arrives as a pull request
 # that can be read and run, which is the point.
-black==26.10.1
+black==26.12.0
 isort==9.0.2
 ruff==0.17.7
 flake8==7.5.0
