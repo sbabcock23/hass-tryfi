@@ -9,4 +9,4 @@ pytest-cov
 # leaves habluetooth floating. habluetooth 10 (20 December 2026) removed that
 # name, so every test errored in setup. Core 2026.10 itself pins 7.1.2. Drop
 # this once a harness release works with habluetooth 10.
-habluetooth<10
+habluetooth<11
